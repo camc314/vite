@@ -36,7 +36,7 @@ export function ssrManifestPlugin(): Plugin {
       for (const file in bundle) {
         const chunk = bundle[file]
         if (chunk.type === 'chunk') {
-          for (const id in chunk.modules) {
+          for (const id of chunk.moduleIds) {
             const normalizedId = normalizePath(relative(config.root, id))
             const mappedChunks =
               ssrManifest[normalizedId] ?? (ssrManifest[normalizedId] = [])

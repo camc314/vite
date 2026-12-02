@@ -27,6 +27,7 @@ import {
   ChunkMetadataMap,
   build,
   createBuilder,
+  injectEnvironmentToHooks,
   onRollupLog,
   resolveBuildOutputs,
   resolveLibFilename,
@@ -2565,3 +2566,238 @@ function getOutputHashChanges(
     unchanged: names.filter((name) => map1[name] === map2[name]),
   }
 }
+
+describe('chunk metadata injection', () => {
+  const mockEnvironment = {
+    config: { consumer: 'client' },
+  } as any
+
+  function createMockChunk(fileName: string, onModulesRead: () => void) {
+    const chunk: any = {
+      type: 'chunk',
+      fileName,
+      preliminaryFileName: fileName,
+    }
+    Object.defineProperty(chunk, 'modules', {
+      get() {
+        onModulesRead()
+        return {
+          [fileName]: { code: '', renderedLength: 0, renderedExports: [] },
+        }
+      },
+      enumerable: true,
+      configurable: true,
+    })
+    return chunk
+  }
+
+  function createMockContext() {
+    return { meta: {} } as any
+  }
+
+  test('lazily evaluates chunk.modules and shares mutations across hooks', () => {
+    const chunkMetadataMap = new ChunkMetadataMap()
+    let readCount = 0
+    const onRead = () => {
+      readCount++
+    }
+
+    let observedInGenerateBundle: any
+    let observedInWriteBundle: any
+
+    const plugin1 = injectEnvironmentToHooks(
+      mockEnvironment,
+      chunkMetadataMap,
+      {
+        name: 'p1',
+        renderChunk(_code, chunk) {
+          chunk.viteMetadata!.importedCss.add('a.css')
+          return null
+        },
+      },
+    )
+    const plugin2 = injectEnvironmentToHooks(
+      mockEnvironment,
+      chunkMetadataMap,
+      {
+        name: 'p2',
+        renderChunk(_code, chunk) {
+          expect(chunk.viteMetadata!.importedCss.has('a.css')).toBe(true)
+          ;(chunk.modules as any).custom = { renderedLength: 1 }
+          return null
+        },
+        generateBundle(_opts, bundle) {
+          observedInGenerateBundle = (bundle['entry.js'] as OutputChunk).modules
+        },
+        writeBundle(_opts, bundle) {
+          observedInWriteBundle = (bundle['entry.js'] as OutputChunk).modules
+        },
+      },
+    )
+
+    const chunk1 = createMockChunk('entry.js', onRead)
+    ;(plugin1.renderChunk as Function).call(createMockContext(), '', chunk1)
+    expect(readCount).toBe(0)
+
+    const chunk2 = createMockChunk('entry.js', onRead)
+    ;(plugin2.renderChunk as Function).call(createMockContext(), '', chunk2)
+    expect(readCount).toBe(1)
+
+    const gbBundle = { 'entry.js': createMockChunk('entry.js', onRead) }
+    ;(plugin2.generateBundle as Function).call(
+      createMockContext(),
+      {},
+      gbBundle,
+    )
+    expect(readCount).toBe(1)
+    expect(observedInGenerateBundle).toBe(chunk2.modules)
+    expect(observedInGenerateBundle.custom).toStrictEqual({ renderedLength: 1 })
+
+    const wbBundle = { 'entry.js': createMockChunk('entry.js', onRead) }
+    ;(plugin2.writeBundle as Function).call(createMockContext(), {}, wbBundle)
+    expect(readCount).toBe(1)
+    expect(observedInWriteBundle).toBe(chunk2.modules)
+  })
+
+  test('resets viteMetadata and lazy modules on watch rebuilds', () => {
+    const chunkMetadataMap = new ChunkMetadataMap()
+    let readCount = 0
+    const onRead = () => {
+      readCount++
+    }
+
+    const plugin = injectEnvironmentToHooks(mockEnvironment, chunkMetadataMap, {
+      name: 'watch-plugin',
+      renderChunk() {
+        return null
+      },
+    })
+
+    const build1ChunkA = createMockChunk('entry.js', onRead)
+    ;(plugin.renderChunk as Function).call(
+      createMockContext(),
+      '',
+      build1ChunkA,
+    )
+    build1ChunkA.viteMetadata!.importedCss.add('v1.css')
+    ;(build1ChunkA.modules as any).fromBuild1 = true
+    expect(readCount).toBe(1)
+
+    // Second renderChunk in same build preserves metadata and modules
+    const build1ChunkB = createMockChunk('entry.js', onRead)
+    ;(plugin.renderChunk as Function).call(
+      createMockContext(),
+      '',
+      build1ChunkB,
+    )
+    expect(build1ChunkB.viteMetadata!.importedCss.has('v1.css')).toBe(true)
+    expect((build1ChunkB.modules as any).fromBuild1).toBe(true)
+    expect(readCount).toBe(1)
+
+    // Watch rebuild clears reset set
+    chunkMetadataMap.clearResetChunks()
+    const build2Chunk = createMockChunk('entry.js', onRead)
+    ;(plugin.renderChunk as Function).call(createMockContext(), '', build2Chunk)
+    expect(readCount).toBe(1)
+    expect(build2Chunk.viteMetadata!.importedCss.size).toBe(0)
+    expect((build2Chunk.modules as any).fromBuild1).toBeUndefined()
+    expect(readCount).toBe(2)
+  })
+
+  test('lazily injects metadata on accessed bundle items in generateBundle and writeBundle', () => {
+    const chunkMetadataMap = new ChunkMetadataMap()
+    let readCount = 0
+    const onRead = () => {
+      readCount++
+    }
+
+    const plugin = injectEnvironmentToHooks(mockEnvironment, chunkMetadataMap, {
+      name: 'lazy-bundle',
+      generateBundle(_opts, bundle) {
+        expect(Object.keys(bundle)).toStrictEqual(['entry.js', 'entry.js.map'])
+        const entry = bundle['entry.js']
+        expect(entry).toBe(bundle['entry.js'])
+        expect(Object.keys(entry)).toContain('viteMetadata')
+        expect(Object.keys(entry)).toContain('modules')
+        delete bundle['entry.js.map']
+      },
+    })
+
+    const entryChunk = createMockChunk('entry.js', onRead)
+    const mapAsset: any = {
+      type: 'asset',
+      fileName: 'entry.js.map',
+      source: '{}',
+    }
+    const rawBundle: Record<string, any> = {
+      'entry.js': entryChunk,
+      'entry.js.map': mapAsset,
+    }
+    ;(plugin.generateBundle as Function).call(
+      createMockContext(),
+      {},
+      rawBundle,
+    )
+
+    expect(readCount).toBe(0)
+    expect(Object.hasOwn(entryChunk, 'viteMetadata')).toBe(true)
+    expect(Object.hasOwn(mapAsset, 'viteMetadata')).toBe(false)
+    expect('entry.js.map' in rawBundle).toBe(false)
+  })
+
+  test('preserves lazy output and shares viteMetadata and modules across full build', async () => {
+    let modulesInGenerateBundle: any
+    const result = (await build({
+      root: resolve(dirname, 'packages/build-project'),
+      logLevel: 'silent',
+      build: {
+        write: false,
+        sourcemap: true,
+        rolldownOptions: {
+          input: 'virtual:meta-entry',
+        },
+      },
+      plugins: [
+        {
+          name: 'virtual-meta-test',
+          resolveId(id) {
+            if (id === 'virtual:meta-entry') return '\0' + id
+          },
+          load(id) {
+            if (id === '\0virtual:meta-entry') return 'export const x = 1'
+          },
+          renderChunk(_code, chunk) {
+            chunk.viteMetadata!.importedAssets.add('custom.txt')
+            ;(chunk.modules as any)['virtual:injected'] = {
+              code: null,
+              renderedLength: 0,
+              renderedExports: [],
+            }
+            return null
+          },
+          generateBundle(_opts, bundle) {
+            const entry = Object.values(bundle).find(
+              (item): item is OutputChunk => item.type === 'chunk',
+            )!
+            expect(entry.viteMetadata!.importedAssets.has('custom.txt')).toBe(
+              true,
+            )
+            modulesInGenerateBundle = entry.modules
+            expect((entry.modules as any)['virtual:injected']).toBeDefined()
+          },
+        },
+      ],
+    })) as RolldownOutput
+
+    expect(Object.getOwnPropertyDescriptor(result, 'output')?.get).toBeTypeOf(
+      'function',
+    )
+    const entryChunk = result.output.find(
+      (item): item is OutputChunk => item.type === 'chunk',
+    )!
+    expect(entryChunk.viteMetadata!.importedAssets.has('custom.txt')).toBe(true)
+    expect(entryChunk.modules).toBe(modulesInGenerateBundle)
+    expect(Object.keys(entryChunk)).toContain('viteMetadata')
+    expect(Object.keys(entryChunk)).toContain('modules')
+  })
+})

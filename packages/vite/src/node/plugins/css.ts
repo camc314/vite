@@ -733,40 +733,64 @@ export function cssPostPlugin(config: ResolvedConfig): Plugin {
       ? {
           async renderChunk(code, chunk, opts, meta) {
             const chunkStyles: ChunkStyle[] = []
-            // the chunk is empty if it's a dynamic entry chunk that only contains a CSS import
-            const isJsChunkEmpty = code === '' && !chunk.isEntry
-            let isPureCssChunk = chunk.exports.length === 0
-            const ids = Object.keys(chunk.modules)
-            for (const id of ids) {
-              const content = styles.get(id)
-              if (content !== undefined) {
-                // ?transform-only is used for ?url and shouldn't be included in normal CSS chunks
-                if (transformOnlyRE.test(id)) {
-                  continue
-                }
-
-                // If this CSS is scoped to its importers exports, check if those importers exports
-                // are rendered in the chunks. If they are not, we can skip bundling this CSS.
-                const cssScopeTo =
-                  this.getModuleInfo(id)?.meta?.vite?.cssScopeTo
-                if (
-                  cssScopeTo &&
-                  !isCssScopeToRendered(cssScopeTo, meta.chunks)
-                ) {
-                  continue
-                }
-
-                // a css module contains JS, so it makes this not a pure css chunk
-                if (cssModuleRE.test(id)) {
+            let isPureCssChunk = false
+            if (styles.size > 0) {
+              // the chunk is empty if it's a dynamic entry chunk that only contains a CSS import
+              const isJsChunkEmpty = code === '' && !chunk.isEntry
+              isPureCssChunk = chunk.exports.length === 0
+              let styleCount = 0
+              let firstStyleId: string | undefined
+              for (const id of chunk.moduleIds) {
+                if (styles.has(id)) {
+                  styleCount++
+                  if (styleCount === 1) {
+                    firstStyleId = id
+                  } else {
+                    break
+                  }
+                } else if (!isJsChunkEmpty) {
+                  // if the module does not have a style, then it's not a pure css chunk.
+                  // this is true because in the `transform` hook above, only modules
+                  // that are css gets added to the `styles` map.
                   isPureCssChunk = false
                 }
+              }
+              if (styleCount > 0) {
+                // `chunk.moduleIds` is not in execution order, so fall back to
+                // `Object.keys(chunk.modules)` when multiple styles need ordering
+                const ids =
+                  styleCount === 1
+                    ? [firstStyleId!]
+                    : Object.keys(chunk.modules)
+                for (const id of ids) {
+                  const content = styles.get(id)
+                  if (content !== undefined) {
+                    // ?transform-only is used for ?url and shouldn't be included in normal CSS chunks
+                    if (transformOnlyRE.test(id)) {
+                      continue
+                    }
 
-                chunkStyles.push({ content, moduleId: id })
-              } else if (!isJsChunkEmpty) {
-                // if the module does not have a style, then it's not a pure css chunk.
-                // this is true because in the `transform` hook above, only modules
-                // that are css gets added to the `styles` map.
-                isPureCssChunk = false
+                    // If this CSS is scoped to its importers exports, check if those importers exports
+                    // are rendered in the chunks. If they are not, we can skip bundling this CSS.
+                    const cssScopeTo =
+                      this.getModuleInfo(id)?.meta?.vite?.cssScopeTo
+                    if (
+                      cssScopeTo &&
+                      !isCssScopeToRendered(cssScopeTo, meta.chunks)
+                    ) {
+                      continue
+                    }
+
+                    // a css module contains JS, so it makes this not a pure css chunk
+                    if (cssModuleRE.test(id)) {
+                      isPureCssChunk = false
+                    }
+
+                    chunkStyles.push({ content, moduleId: id })
+                  } else if (!isJsChunkEmpty) {
+                    isPureCssChunk = false
+                  }
+                }
               }
             }
 
@@ -1265,12 +1289,10 @@ export function cssPostPlugin(config: ResolvedConfig): Plugin {
         })
       }
 
-      const cssAssets = Object.values(bundle).filter(
-        (asset): asset is OutputAsset =>
-          asset.type === 'asset' && asset.fileName.endsWith('.css'),
-      )
-      for (const cssAsset of cssAssets) {
-        if (typeof cssAsset.source === 'string') {
+      for (const file in bundle) {
+        if (!file.endsWith('.css')) continue
+        const cssAsset = bundle[file]
+        if (cssAsset.type === 'asset' && typeof cssAsset.source === 'string') {
           cssAsset.source = cssAsset.source.replace(viteHashUpdateMarkerRE, '')
         }
       }

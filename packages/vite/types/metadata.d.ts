@@ -7,7 +7,7 @@ export interface ChunkMetadata {
   importedAssets: Set<string>
   importedCss: Set<string>
   /** @internal */
-  __modules: any
+  __modules?: any
 }
 
 export interface CustomPluginOptionsVite {

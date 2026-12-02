@@ -14,6 +14,7 @@ import type {
   OutputOptions,
   PluginContext,
   RenderedChunk,
+  RenderedModule,
   RolldownBuild,
   RolldownOptions,
   RolldownOutput,
@@ -929,8 +930,29 @@ async function buildEnvironment(
       res.push(await bundle[options.write ? 'write' : 'generate'](output))
     }
     for (const output of res) {
-      for (const chunk of output.output) {
-        injectChunkMetadata(chunkMetadataMap, chunk)
+      const originalOutputDescriptor = Object.getOwnPropertyDescriptor(
+        output,
+        'output',
+      )
+      if (originalOutputDescriptor?.get) {
+        let injectedOutput: RolldownOutput['output'] | undefined
+        Object.defineProperty(output, 'output', {
+          get() {
+            if (!injectedOutput) {
+              injectedOutput = originalOutputDescriptor.get!.call(output)
+              for (const chunk of injectedOutput!) {
+                injectChunkMetadata(chunkMetadataMap, chunk)
+              }
+            }
+            return injectedOutput
+          },
+          enumerable: true,
+          configurable: true,
+        })
+      } else {
+        for (const chunk of output.output) {
+          injectChunkMetadata(chunkMetadataMap, chunk)
+        }
       }
     }
     logger.info(
@@ -1254,7 +1276,14 @@ function isExternal(id: string, test: string | RegExp) {
 
 export class ChunkMetadataMap {
   private _inner = new Map<string, ChunkMetadata | AssetMetadata>()
+  private _modules = new Map<string, Record<string, RenderedModule>>()
   private _resetChunks = new Set<string>()
+  /** @internal */
+  readonly _viteMetadataDescriptor: PropertyDescriptor
+
+  constructor() {
+    this._viteMetadataDescriptor = createViteMetadataDescriptor(this)
+  }
 
   private _getKey(chunk: RenderedChunk | OutputChunk | OutputAsset): string {
     return 'preliminaryFileName' in chunk
@@ -1262,31 +1291,39 @@ export class ChunkMetadataMap {
       : chunk.fileName
   }
 
-  private _getDefaultValue(
-    chunk: RenderedChunk | OutputChunk | OutputAsset,
-  ): ChunkMetadata | AssetMetadata {
-    return chunk.type === 'chunk'
-      ? {
-          importedAssets: new Set(),
-          importedCss: new Set(),
-          // NOTE: adding this as a workaround for now ideally we'd want to remove this workaround
-          // use shared `chunk.modules` object to allow mutation on js side plugins
-          __modules: chunk.modules,
-        }
-      : {
-          importedAssets: new Set(),
-          importedCss: new Set(),
-        }
+  private _getDefaultValue(): ChunkMetadata | AssetMetadata {
+    return {
+      importedAssets: new Set(),
+      importedCss: new Set(),
+    }
   }
 
   get(
     chunk: RenderedChunk | OutputChunk | OutputAsset,
   ): ChunkMetadata | AssetMetadata {
     const key = this._getKey(chunk)
-    if (!this._inner.has(key)) {
-      this._inner.set(key, this._getDefaultValue(chunk))
+    let metadata = this._inner.get(key)
+    if (!metadata) {
+      metadata = this._getDefaultValue()
+      this._inner.set(key, metadata)
     }
-    return this._inner.get(key)!
+    return metadata
+  }
+
+  // NOTE: adding this as a workaround for now ideally we'd want to remove this workaround
+  // use shared `chunk.modules` object to allow mutation on js side plugins
+  getModules(
+    chunk: RenderedChunk | OutputChunk,
+    originalGetter?: () => Record<string, RenderedModule>,
+    originalValue?: Record<string, RenderedModule>,
+  ): Record<string, RenderedModule> {
+    const key = this._getKey(chunk)
+    let modules = this._modules.get(key)
+    if (modules === undefined) {
+      modules = originalGetter ? originalGetter.call(chunk) : originalValue!
+      this._modules.set(key, modules)
+    }
+    return modules
   }
 
   // reset chunk metadata on the first RenderChunk call for watch mode
@@ -1295,11 +1332,24 @@ export class ChunkMetadataMap {
     if (this._resetChunks.has(key)) return
 
     this._resetChunks.add(key)
-    this._inner.set(key, this._getDefaultValue(chunk))
+    this._inner.delete(key)
+    this._modules.delete(key)
   }
 
   clearResetChunks(): void {
     this._resetChunks.clear()
+  }
+}
+
+function createViteMetadataDescriptor(
+  chunkMetadataMap: ChunkMetadataMap,
+): PropertyDescriptor {
+  return {
+    get(this: RenderedChunk | OutputChunk | OutputAsset) {
+      return chunkMetadataMap.get(this)
+    },
+    enumerable: true,
+    configurable: true,
   }
 }
 
@@ -1491,9 +1541,11 @@ function wrapEnvironmentHook<HookName extends keyof Plugin>(
       injectChunkMetadata(chunkMetadataMap, args[0])
     }
     if (hookName === 'generateBundle' || hookName === 'writeBundle') {
-      const bundle = args[1] as OutputBundle
-      for (const chunk of Object.values(bundle)) {
-        injectChunkMetadata(chunkMetadataMap, chunk)
+      if (args[1]) {
+        args[1] = createLazyMetadataBundle(
+          chunkMetadataMap,
+          args[1] as OutputBundle,
+        )
       }
     }
     return fn.call(injectEnvironmentInContext(this, environment), ...args)
@@ -1506,6 +1558,28 @@ function wrapEnvironmentHook<HookName extends keyof Plugin>(
   }
 }
 
+function createLazyMetadataBundle(
+  chunkMetadataMap: ChunkMetadataMap,
+  bundle: OutputBundle,
+): OutputBundle {
+  const injected = new WeakSet<object>()
+  return new Proxy(bundle, {
+    get(target, prop, receiver) {
+      const item = Reflect.get(target, prop, receiver)
+      if (
+        item &&
+        typeof item === 'object' &&
+        !injected.has(item) &&
+        (item.type === 'chunk' || item.type === 'asset')
+      ) {
+        injected.add(item)
+        injectChunkMetadata(chunkMetadataMap, item)
+      }
+      return item
+    },
+  })
+}
+
 function injectChunkMetadata(
   chunkMetadataMap: ChunkMetadataMap,
   chunk: RenderedChunk | OutputChunk | OutputAsset,
@@ -1514,18 +1588,33 @@ function injectChunkMetadata(
   if (resetChunkMetadata) {
     chunkMetadataMap.reset(chunk)
   }
+  if (Object.hasOwn(chunk, 'viteMetadata')) {
+    return
+  }
   // define instead of assign to avoid detected as a change
   // https://github.com/rolldown/rolldown/blob/f4c5ff27799f2b0152c689c398e61bc7d30429ff/packages/rolldown/src/utils/transform-to-rollup-output.ts#L87
-  Object.defineProperty(chunk, 'viteMetadata', {
-    value: chunkMetadataMap.get(chunk),
-    enumerable: true,
-  })
+  Object.defineProperty(
+    chunk,
+    'viteMetadata',
+    chunkMetadataMap._viteMetadataDescriptor,
+  )
   if (chunk.type === 'chunk') {
+    const originalModulesDescriptor = Object.getOwnPropertyDescriptor(
+      chunk,
+      'modules',
+    )
+    const originalModulesGetter = originalModulesDescriptor?.get
+    const originalModulesValue = originalModulesDescriptor?.value
     Object.defineProperty(chunk, 'modules', {
       get() {
-        return chunk.viteMetadata!.__modules
+        return chunkMetadataMap.getModules(
+          chunk,
+          originalModulesGetter,
+          originalModulesValue,
+        )
       },
       enumerable: true,
+      configurable: true,
     })
   }
 }
